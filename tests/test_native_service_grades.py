@@ -1105,6 +1105,18 @@ async def test_human_original_token_uses_current_same_scope_roles_without_delega
                for request in native_http.keystone.requests)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["member", "manager", "admin"])
+async def test_human_reader_issuance_preserves_current_management_role_for_scoped_writes(native_http, role):
+    headers = native_http.headers(["reader"])
+    native_http.current_roles["user-a", "project-a"] = [role]
+    assert (await native_http.client.patch(SERVER, json={"dns": "9.9.9.9"}, headers=headers)).status_code == 200
+    created = await native_http.client.post(SERVER + "/clients", json={"name": "current-human-role"}, headers=headers)
+    assert created.status_code == 201
+    assert created.json()["owner_user_id"] == "user-a"
+    assert (await native_http.client.delete(SERVER + "/clients/" + created.json()["id"], headers=headers)).status_code == 204
+
+
 RESTRICTED_CREDENTIALS = [
     pytest.param(["application_credential"], {"application_credential": {"id": "app-a"}}, id="application-credential"),
     pytest.param(["password"], {"OS-TRUST:trust": {"id": "trust-a", "trustor_user_id": "system-user",
@@ -1191,6 +1203,50 @@ async def test_restricted_role_ceiling_intersects_current_roles_without_reissue(
     assert (await native_http.client.get(SERVER, headers=headers)).status_code == 403
     assert all(request["method"] == "GET" and request["subject_token"] == headers["X-Auth-Token"]
                for request in native_http.keystone.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("methods,token_data", RESTRICTED_CREDENTIALS)
+@pytest.mark.parametrize("role,system_admin", [
+    ("member", False), ("manager", False), ("admin", False), ("admin", True),
+])
+async def test_reader_delegation_ceiling_survives_current_management_and_permissive_policy(
+    native_http, operator_policy, delegated, monkeypatch, methods, token_data, role, system_admin,
+):
+    _, replace = operator_policy
+    replace({action: "@" for action in policy.ACTION_NAMES})
+    headers = native_http.headers(["reader"], methods=methods, token_data=token_data)
+    # Current effective reader is implied by the stronger native project role.
+    native_http.graph[role] = ["reader"]
+    native_http.current_roles["user-a", "project-a"] = [role]
+    if system_admin:
+        native_http.system_admins.add("user-a")
+    decrypt = MagicMock(side_effect=AssertionError("reader ceiling must precede private key decryption"))
+    monkeypatch.setattr(k3s_crypto, "decrypt_wg_client_key", decrypt)
+
+    assert (await native_http.client.get(SERVER, headers=headers)).status_code == 200
+    assert (await native_http.client.get(SERVER + "/clients", headers=headers)).status_code == 200
+    catalog = await native_http.client.get("/v1/policy/capabilities", headers=headers)
+    assert catalog.status_code == 200
+    assert set(catalog.json()["actions"]) == set(policy.CAPABILITY_ACTIONS["waygate-inventory_reader"])
+    for method, path, body in [
+        ("GET", CLIENT + "/config", None),
+        ("POST", SERVER + "/clients", {"name": "denied-reader"}),
+        ("PATCH", CLIENT, {"name": "denied-reader"}),
+        ("PATCH", CLIENT, {"enabled": False}),
+        ("DELETE", CLIENT, None),
+        ("PATCH", SERVER, {"dns": "9.9.9.9"}),
+        ("POST", SERVER + "/agent-token/rotate", None),
+        ("POST", "/v1/servers", {"name": "denied-reader"}),
+        ("GET", "/v1/admin/resource-policies", None),
+        ("GET", SERVER + "/agent/desired-state", None),
+    ]:
+        response = await native_http.client.request(method, path, json=body, headers=headers)
+        assert response.status_code == (401 if path.endswith("/agent/desired-state") else 403)
+    assert (await waygate_db.get_client("server-a", "project-a", "own"))["name"] == "own"
+    assert delegated.purposes == []
+    decrypt.assert_not_called()
+    assert all(request["method"] == "GET" for request in native_http.keystone.requests)
 
 
 @pytest.mark.asyncio
