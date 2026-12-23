@@ -17,6 +17,8 @@ The 0.3.8 release is immutable tag `v0.3.8` at commit `8238a321a70665fea2b715e6c
 
 `waygate/policy.py` registers twenty native per-operation oslo.policy rules (twenty-one after the unreleased `waygate:network:update` route-edit action below). Member/manager/admin authorize owned management; reader authorizes four nonsecret inventory actions only. Mandatory floors precede operator YAML; per-action deny/reload and safe failure behavior are shared by routes and `waygate/api/policy.py` authenticated no-store capability discovery. Clients retain assign-once ownership, no foreign private config or key decryption bypass; bundle export remains owner-scoped; machine callbacks retain durable server bearer authority.
 
+Reader-only issuance roles on explicitly restricted tokens are intersected with current project roles before those policy floors, including for current project/system admins. `tests/test_native_service_grades.py::test_reader_delegation_ceiling_survives_current_management_and_permissive_policy` defines HTTP regressions for member/manager/admin implications, permissive YAML, inventory, writes and private/system/machine boundaries. Ordinary human tokens instead use current same-project roles; reader issuance alone is not a delegation marker. No general vendor-specific read-only token flag is interpreted, and nonempty application credential access rules are rejected rather than enforced. These are source/test boundaries, not live Keystone evidence. Focused check: `uv run pytest tests/test_native_service_grades.py -q`.
+
 `services/execution.py` retains operation-owned two-hour impersonating Trusts and006 persisted capability/role-ID identity, selecting an actually effective native core role in least-authority order member→manager→admin. Manager/admin alone do not require implied member and cannot mint it. Admission inspects and sends the exact original scoped credential without reissue, requiring its issued roles to contain the delegated role's current native closure. Every send rechecks exact delegated role, enabled actor/project/domains, action, Trust and SQL job lease; cached token role ID/name pairs must remain within that current closure and cannot imply a higher core role. Keystone password Trust token expiry is independent: a native24-hour token does not extend the two-hour operation/Trust deadline. Both expirations remain enforced before actual provider sends. No schema, native policy or role assignment is widened.
 
 Kolla initializes a missing empty policy map without overwriting operator rules, mounts it read-only in API/worker and renders `[oslo_policy]`; images ship a non-active sample. Existing0.3.5 Sentinel/status cache implementation and agent/credential behavior are retained. Before any future upgrade audit the immutable ledger, back up protected config/DB/images, quiesce lifecycle admission, drain/stop old workers and install the exact published wheel/role before tagged rollout. Never run old member-only workers on new manager/admin grants. The 0.3.8 and 0.3.9 production rollouts are documented in `RELEASE_NOTES.md`; 0.3.9 changed no schema and the migration ledger remained 001–008.
@@ -485,9 +487,9 @@ python3 scripts/check_architecture.py --staged
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "d27174394f3fdc15d83f48c613cc37e0f494b53f863011df28a81721d7a8cde3",
-  "reviewed_at": "2026-11-13T08:07:14Z",
-  "summary": "Reviewed Waygate 0.3.9 metadata, exact detached-port deletion recovery, 0.3.8 production evidence, migrations and release gates"
+  "source_sha256": "18addc0e46414cb91ec1895d0a929dc6130d35edabc7ef06a7d4628801b8503a",
+  "reviewed_at": "2026-12-22T11:00:16Z",
+  "summary": "Reviewed waygate/auth.py, waygate/policy.py, API clients/servers/policy, native service grade HTTP tests and spec: regression coverage and documentation only; no runtime or schema change."
 }
 ```
 <!-- architecture-review:end -->

@@ -22,8 +22,11 @@ Per-operation oslo.policy rules SHALL apply after mandatory project/core-role/cr
 - **AND** persisted role ID, token role-ID/name ceiling, current actor/project/domain/action, Trust and job ownership are rechecked; no missing member is manufactured.
 
 #### Scenario: Original credential attenuation
-- **WHEN** an original restricted credential has reader while current user membership has member
-- **THEN** discovery/inventory remain reader-only and provider execution, private downloads and global administration are denied.
+- **WHEN** an original restricted credential has only reader while current effective project roles include reader through member, manager or admin, including a current system administrator
+- **THEN** discovery/inventory remain reader-only; ordinary scoped writes, provider execution, private downloads and global administration are denied, even under permissive operator policy.
+- **AND** ordinary human authentication without a delegation marker continues to use current effective roles, not issuance roles, for same-project actions.
+
+The reader-only ceiling here is the intersection of issuance roles with current roles **for restricted credentials** (such as a Trust or application credential), not a generic read-only flag in every Keystone token. Waygate does not interpret arbitrary vendor-specific read-only markers; nonempty application credential access rules are rejected entirely. A human token with only reader at issuance is not by itself an explicit delegation marker. These boundaries require separate design and Keystone interoperability validation before any broader read-only marker can be supported.
 
 ### Requirement: Assigned profile access
 Connect users SHALL download only their own assigned client profile. Nullable persisted owner_user_id SHALL be upgraded additively; assignment SHALL validate current enabled project membership. Unknown-owner legacy and imported clients SHALL fail closed for ordinary users. Metadata SHALL contain no private key, PSK, token or profile text.
