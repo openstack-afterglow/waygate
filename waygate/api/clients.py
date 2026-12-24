@@ -10,13 +10,19 @@ from waygate import policy
 from waygate.auth import require_action, require_clients_update, validate_client_owner
 from waygate.db import is_db_available
 from waygate.models.schemas import (
+    DestinationPolicy,
     WaygateClientCreateRequest,
     WaygateClientCreateResponse,
     WaygateClientInfo,
     WaygateClientUpdateRequest,
+    validate_destination_tunnel,
 )
 from waygate.services import k3s_crypto, waygate_agent_auth, waygate_config, waygate_db, waygate_ipam, waygate_keys
-from waygate.services.store import WaygateClientConflictError, WaygateClientOwnerConflictError
+from waygate.services.store import (
+    DestinationPolicyUnsupportedError,
+    WaygateClientConflictError,
+    WaygateClientOwnerConflictError,
+)
 
 router = APIRouter()
 _logger = logging.getLogger(__name__)
@@ -33,6 +39,17 @@ async def _get_owned_server(project_id: str, server_id: str) -> dict:
     if not server:
         raise HTTPException(status_code=404, detail="Waygate 서버를 찾을 수 없습니다")
     return server
+
+
+def _check_destination_policy(server: dict, destinations: DestinationPolicy | None) -> None:
+    if destinations is None:
+        return
+    if server.get("supports_destination_policy") is not True:
+        raise HTTPException(status_code=409, detail="destination_policy_unsupported")
+    try:
+        validate_destination_tunnel(destinations, server["tunnel_cidr"])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 _ONLINE_WINDOW = timedelta(seconds=120)
@@ -92,6 +109,7 @@ async def create_waygate_client(
     if not server.get("server_public_key"):
         raise HTTPException(status_code=409, detail="Waygate 서버 공개키가 아직 등록되지 않았습니다")
 
+    _check_destination_policy(server, body.allowed_destinations)
     owner_user_id = body.owner_user_id if "owner_user_id" in body.model_fields_set else token_info["user_id"]
     await validate_client_owner(project_id, owner_user_id)
 
@@ -115,6 +133,7 @@ async def create_waygate_client(
         "preshared_key_encrypted": k3s_crypto.encrypt_wg_client_key(preshared_key),
         "tunnel_ip": tunnel_ip,
         "allowed_ips": allowed_ips,
+        "allowed_destinations": body.model_dump()["allowed_destinations"],
     }
     for field in ("dns", "mtu", "persistent_keepalive"):
         if field in body.model_fields_set:
@@ -129,6 +148,8 @@ async def create_waygate_client(
             client_id,
             data,
         )
+    except DestinationPolicyUnsupportedError as exc:
+        raise HTTPException(status_code=409, detail="destination_policy_unsupported") from exc
     except WaygateClientConflictError as exc:
         if exc.field == "name":
             detail = "동일한 이름의 클라이언트가 이미 존재합니다"
@@ -147,7 +168,10 @@ async def create_waygate_client(
         and client.get("owner_user_id") == token_info["user_id"]
         and client.get("enabled")
     ):
-        attachment_routes = await waygate_db.list_active_attachment_routes(server_id)
+        attachment_routes = (
+            await waygate_db.list_active_attachment_routes(server_id)
+            if client.get("allowed_destinations") is None else []
+        )
         tunnel_conf = waygate_config.render_client_conf(
             private_key=private_key,
             tunnel_ip=client["tunnel_ip"],
@@ -160,6 +184,8 @@ async def create_waygate_client(
             listen_port=server["listen_port"],
             allowed_ips=client.get("allowed_ips") or [server["tunnel_cidr"]],
             attachment_routes=attachment_routes,
+            allowed_destinations=client.get("allowed_destinations"),
+            tunnel_cidr=server["tunnel_cidr"],
         )
 
     info = _merge_client_status(client, await waygate_agent_auth.get_status_result(server_id))
@@ -192,13 +218,16 @@ async def update_waygate_client(
         raise HTTPException(status_code=403, detail="Waygate client editing is not authorized")
     if "enabled" in body.model_fields_set and not policy.allows(token_info, "waygate:client:set-enabled"):
         raise HTTPException(status_code=403, detail="Waygate client enable/revoke is not authorized")
-    await _get_owned_server(project_id, server_id)
+    server = await _get_owned_server(project_id, server_id)
+    _check_destination_policy(server, body.allowed_destinations)
     if "owner_user_id" in body.model_fields_set:
         if body.owner_user_id is None:
             raise HTTPException(status_code=422, detail="An assigned client owner cannot be cleared; delete the profile")
         await validate_client_owner(project_id, body.owner_user_id)
     try:
         updated = await waygate_db.update_client(server_id, project_id, client_id, **body.model_dump(exclude_unset=True))
+    except DestinationPolicyUnsupportedError as exc:
+        raise HTTPException(status_code=409, detail="destination_policy_unsupported") from exc
     except WaygateClientOwnerConflictError as exc:
         raise HTTPException(
             status_code=409, detail="Only unassigned profiles can be assigned; a known owner cannot be transferred",
@@ -247,7 +276,10 @@ async def download_vpn_client_config(server_id: str, client_id: str, token_info:
             _logger.error("Waygate 클라이언트 preshared key 복호화 실패 (client=%s)", client_id)
             raise HTTPException(status_code=500, detail="클라이언트 키 복호화에 실패했습니다. 관리자에게 문의하세요.")
 
-    attachment_routes = await waygate_db.list_active_attachment_routes(server_id)
+    attachment_routes = (
+        await waygate_db.list_active_attachment_routes(server_id)
+        if client.get("allowed_destinations") is None else []
+    )
     tunnel_conf = waygate_config.render_client_conf(
         private_key=private_key,
         tunnel_ip=client["tunnel_ip"],
@@ -260,6 +292,8 @@ async def download_vpn_client_config(server_id: str, client_id: str, token_info:
         listen_port=server["listen_port"],
         allowed_ips=client.get("allowed_ips") or [server["tunnel_cidr"]],
         attachment_routes=attachment_routes,
+        allowed_destinations=client.get("allowed_destinations"),
+        tunnel_cidr=server["tunnel_cidr"],
     )
 
     return Response(

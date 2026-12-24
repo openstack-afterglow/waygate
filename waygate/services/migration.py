@@ -35,6 +35,7 @@ _SALT_LEN = 16
 _NONCE_LEN = 12
 _KEY_LEN = 32
 BUNDLE_VERSION = 1
+POLICY_BUNDLE_VERSION = 2
 
 
 class WaygateMigrationError(Exception):
@@ -108,6 +109,7 @@ async def export_bundle(project_id: str, server: dict, passphrase: str, *, calle
             "name": c["name"],
             "tunnel_ip": c["tunnel_ip"],
             "allowed_ips": c.get("allowed_ips") or [],
+            "allowed_destinations": c.get("allowed_destinations"),
             "dns": c.get("dns"),
             "mtu": c.get("mtu"),
             "persistent_keepalive": c.get("persistent_keepalive", 25),
@@ -120,7 +122,11 @@ async def export_bundle(project_id: str, server: dict, passphrase: str, *, calle
         client_entries.append(entry)
 
     return {
-        "version": BUNDLE_VERSION,
+        # Old importers reject v2 rather than silently ignoring restrictions.
+        "version": (
+            POLICY_BUNDLE_VERSION if any(c["allowed_destinations"] is not None for c in client_entries)
+            else BUNDLE_VERSION
+        ),
         "export_scope": "caller_owned_and_unassigned_profiles",
         "excluded_assigned_client_count": len(excluded_client_ids),
         "excluded_assigned_client_ids": excluded_client_ids,
@@ -156,10 +162,11 @@ async def import_bundle(project_id: str, target_server: dict, bundle: dict, pass
     각 클라이언트 이름/allowed_ips/dns/mtu/persistent_keepalive 는 기존 request schema 로 재검증한다.
     Source owner metadata is ignored; imported clients remain unassigned in the target project.
     """
-    from waygate.models.schemas import WaygateClientCreateRequest
+    from waygate.models.schemas import WaygateClientCreateRequest, validate_destination_tunnel
+    from waygate.services.store import DestinationPolicyUnsupportedError
 
     server_id = target_server["id"]
-    if not isinstance(bundle, dict) or bundle.get("version") != BUNDLE_VERSION:
+    if not isinstance(bundle, dict) or bundle.get("version") not in (BUNDLE_VERSION, POLICY_BUNDLE_VERSION):
         raise WaygateMigrationError(422, "지원하지 않는 번들 버전입니다")
     entries = bundle.get("clients")
     if not isinstance(entries, list):
@@ -172,14 +179,25 @@ async def import_bundle(project_id: str, target_server: dict, bundle: dict, pass
     for index, entry in enumerate(entries):
         name = entry.get("name") if isinstance(entry, dict) else None
         try:
+            if not isinstance(entry, dict):
+                raise WaygateMigrationError(422, "invalid_client_entry")
+            if bundle["version"] == POLICY_BUNDLE_VERSION and "allowed_destinations" not in entry:
+                raise WaygateMigrationError(422, "destination_policy_missing")
             # 입력 재검증 — 악의적 번들의 name/CIDR/dns/터널 설정이 실행 컨텍스트로 흐르지 않도록.
             validated = WaygateClientCreateRequest(
                 name=name or "",
                 allowed_ips=entry.get("allowed_ips") or None,
+                allowed_destinations=entry.get("allowed_destinations"),
                 dns=entry.get("dns"),
                 mtu=entry.get("mtu"),
                 persistent_keepalive=entry.get("persistent_keepalive", 25),
             )
+            if validated.allowed_destinations is not None:
+                if bundle["version"] != POLICY_BUNDLE_VERSION:
+                    raise WaygateMigrationError(422, "destination_policy_requires_bundle_v2")
+                if target_server.get("supports_destination_policy") is not True:
+                    raise WaygateMigrationError(409, "destination_policy_unsupported")
+                validate_destination_tunnel(validated.allowed_destinations, tunnel_cidr)
             if not isinstance(entry.get("enabled", True), bool):
                 raise WaygateMigrationError(422, "클라이언트 enabled 값이 유효하지 않습니다")
             wrapped = entry.get("private_key_wrapped")
@@ -224,6 +242,7 @@ async def import_bundle(project_id: str, target_server: dict, bundle: dict, pass
                     "preshared_key_encrypted": encrypted_psk,
                     "tunnel_ip": tunnel_ip,
                     "allowed_ips": validated.allowed_ips or [],
+                    "allowed_destinations": validated.model_dump()["allowed_destinations"],
                     "dns": validated.dns,
                     "mtu": validated.mtu,
                     "inherit_dns": False,
@@ -232,6 +251,8 @@ async def import_bundle(project_id: str, target_server: dict, bundle: dict, pass
                 },
             )
             imported += 1
+        except DestinationPolicyUnsupportedError:
+            skipped.append({"name": name, "reason": "destination_policy_unsupported"})
         except WaygateMigrationError as e:
             skipped.append({"name": name, "reason": e.detail})
         except Exception as e:

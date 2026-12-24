@@ -8,7 +8,7 @@ app/models/k3s.py:_NAME_RE.
 
 import ipaddress
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -152,6 +152,7 @@ class WaygateServerInfo(BaseModel):
     agent_install_mode: str = "cloud-init"
     expected_clients: int | None = None
     flavor_tier: WaygateFlavorTier | None = None
+    supports_destination_policy: bool | None = None
     agent_source: str | None = None
     agent_token_issued_at: str | None = None
     agent_token_rotation_pending: bool = False
@@ -180,9 +181,50 @@ def _validate_inheritance_fields(body: BaseModel) -> None:
             raise ValueError(f"{value_field} is required with {flag_field}=false")
 
 
+MAX_DESTINATION_ENTRIES = 50
+MAX_DESTINATION_PORTS = 32
+
+
+class WaygateDestination(BaseModel):
+    """A canonical IPv4 destination, optionally restricted to specific TCP/UDP ports."""
+
+    model_config = {"extra": "forbid"}
+
+    cidr: str = Field(max_length=18)
+    protocol: Literal["tcp", "udp", "any"]
+    ports: list[Annotated[int, Field(strict=True, ge=1, le=65535)]] | None = Field(
+        default=None, min_length=1, max_length=MAX_DESTINATION_PORTS,
+    )
+
+    @field_validator("cidr")
+    @classmethod
+    def validate_cidr(cls, value: str) -> str:
+        network = ipaddress.IPv4Network(value)
+        if value != str(network) or network.prefixlen == 0:
+            raise ValueError("destination must be a canonical IPv4 CIDR other than the default route")
+        return value
+
+    @model_validator(mode="after")
+    def validate_protocol_ports(self):
+        if self.protocol == "any" and self.ports is not None:
+            raise ValueError("ports require tcp or udp")
+        return self
+
+
+DestinationPolicy = Annotated[list[WaygateDestination], Field(max_length=MAX_DESTINATION_ENTRIES)]
+
+
+def validate_destination_tunnel(policy: DestinationPolicy | None, tunnel_cidr: str) -> None:
+    if policy is not None:
+        tunnel = ipaddress.IPv4Network(tunnel_cidr, strict=False)
+        if any(tunnel.overlaps(ipaddress.IPv4Network(entry.cidr)) for entry in policy):
+            raise ValueError("destination CIDRs must not overlap the tunnel subnet")
+
+
 class WaygateClientCreateRequest(BaseModel):
     """VPN 클라이언트(peer) 발급 요청."""
 
+    allowed_destinations: DestinationPolicy | None = None
     name: str
     owner_user_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     allowed_ips: list[str] | None = Field(default=None, max_length=20)
@@ -251,6 +293,7 @@ class WaygateClientCreateRequest(BaseModel):
 class WaygateClientUpdateRequest(BaseModel):
     """VPN 클라이언트 수정 요청. 생략된 값은 유지하고 명시한 값은 override 한다."""
 
+    allowed_destinations: DestinationPolicy | None = None
     name: str | None = None
     owner_user_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     enabled: bool | None = None
@@ -293,6 +336,7 @@ class WaygateClientInfo(BaseModel):
     id: str
     server_id: str
     project_id: str
+    allowed_destinations: DestinationPolicy | None = None
     name: str
     owner_user_id: str | None = None
     enabled: bool
@@ -441,6 +485,7 @@ class WaygateAgentRegisterRequest(BaseModel):
 class WaygateAgentPeerState(BaseModel):
     """에이전트가 보고하는 개별 peer 상태 (wg show dump 파싱 결과)."""
 
+    allowed_destinations: DestinationPolicy | None = None
     public_key: str
     last_handshake_at: str | None = None
     rx_bytes: int = 0

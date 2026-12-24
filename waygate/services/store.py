@@ -28,6 +28,10 @@ class WaygateClientConflictError(Exception):
         super().__init__(f"vpn client unique constraint violation (field={field})")
 
 
+class DestinationPolicyUnsupportedError(Exception):
+    """The gateway has not reported destination policy support."""
+
+
 class WaygateClientOwnerConflictError(Exception):
     """A known profile owner cannot be transferred or cleared (that would expose the existing private key)."""
 
@@ -62,6 +66,7 @@ def _server_to_dict(s: WaygateServer) -> dict:
         "agent_install_mode": s.agent_install_mode,
         "expected_clients": getattr(s, "expected_clients", None),
         "flavor_tier": getattr(s, "flavor_tier", None),
+        "supports_destination_policy": getattr(s, "supports_destination_policy", None),
         "agent_token_issued_at": s.agent_token_issued_at.isoformat() if s.agent_token_issued_at else None,
         "agent_token_rotation_pending": s.agent_token_next_encrypted is not None,
         "server_public_key": getattr(s, "server_public_key", None),
@@ -95,6 +100,7 @@ def _client_to_dict(c: WaygateClient, server: WaygateServer | None = None) -> di
         "psk_enabled": bool(c.preshared_key_encrypted),
         "tunnel_ip": c.tunnel_ip,
         "allowed_ips": c.allowed_ips or [],
+        "allowed_destinations": getattr(c, "allowed_destinations", None),
         "dns": server.dns if server is not None and inherit_dns else c.dns,
         "mtu": c.mtu,
         "persistent_keepalive": (
@@ -464,6 +470,16 @@ async def create_client_record(server_id: str, project_id: str, client_id: str, 
         server = result.scalar_one_or_none()
         if server is None or server.deleted_at is not None or server.status != "ACTIVE":
             raise WaygateClientConflictError()
+        if data.get("allowed_destinations") is not None and server.supports_destination_policy is not True:
+            raise DestinationPolicyUnsupportedError()
+        # Imports preserve keys. Never bind the same key to two client profiles.
+        duplicate = await session.scalar(select(WaygateClient.id).where(
+            WaygateClient.server_id == server_id,
+            WaygateClient.deleted_at.is_(None),
+            WaygateClient.public_key == data["public_key"],
+        ).limit(1))
+        if duplicate is not None:
+            raise WaygateClientConflictError("public_key")
         client = WaygateClient(
             id=client_id,
             server_id=server_id,
@@ -476,6 +492,7 @@ async def create_client_record(server_id: str, project_id: str, client_id: str, 
             preshared_key_encrypted=data.get("preshared_key_encrypted") or None,
             tunnel_ip=data["tunnel_ip"],
             allowed_ips=data.get("allowed_ips") or [],
+            allowed_destinations=data.get("allowed_destinations"),
             dns=data.get("dns"),
             mtu=data.get("mtu"),
             persistent_keepalive=data.get("persistent_keepalive", 25),
@@ -524,6 +541,17 @@ async def list_clients(server_id: str, project_id: str) -> list[dict]:
         )
         result = await session.execute(stmt)
         return [_client_to_dict(c, server) for c, server in result.all()]
+
+
+async def set_destination_policy_support(server_id: str, supported: bool) -> None:
+    factory = get_session_factory()
+    async with factory() as session:
+        await session.execute(
+            update(WaygateServer)
+            .where(WaygateServer.id == server_id, WaygateServer.deleted_at.is_(None))
+            .values(supports_destination_policy=supported)
+        )
+        await session.commit()
 
 
 async def list_all_active_clients(server_id: str) -> list[dict]:
@@ -579,6 +607,8 @@ async def update_client(server_id: str, project_id: str, client_id: str, **field
         client = result.scalar_one_or_none()
         if client is None:
             return None
+        if fields.get("allowed_destinations") is not None and parent.supports_destination_policy is not True:
+            raise DestinationPolicyUnsupportedError()
         # The parent-row lock serializes client updates; ownership is assignable only while unknown.
         if "owner_user_id" in fields and client.owner_user_id is not None and fields["owner_user_id"] != client.owner_user_id:
             raise WaygateClientOwnerConflictError()
@@ -590,6 +620,7 @@ async def update_client(server_id: str, project_id: str, client_id: str, **field
             "name",
             "owner_user_id",
             "enabled",
+            "allowed_destinations",
             "dns",
             "mtu",
             "persistent_keepalive",
