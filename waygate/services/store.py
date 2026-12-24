@@ -84,6 +84,17 @@ def _server_to_dict(s: WaygateServer) -> dict:
     }
 
 
+def _is_enabled(c: WaygateClient) -> bool:
+    return c.enabled if getattr(c, "allowed_destinations", None) is None else bool(c.policy_enabled)
+
+
+def _set_access(c: WaygateClient, *, enabled: bool, destinations: list | None) -> None:
+    """Keep policy clients disabled for API versions that would ignore the policy."""
+    c.allowed_destinations = destinations
+    c.policy_enabled = None if destinations is None else enabled
+    c.enabled = enabled and destinations is None
+
+
 def _client_to_dict(c: WaygateClient, server: WaygateServer | None = None) -> dict:
     inherit_dns = bool(getattr(c, "inherit_dns", False))
     inherit_keepalive = bool(getattr(c, "inherit_persistent_keepalive", False))
@@ -93,7 +104,7 @@ def _client_to_dict(c: WaygateClient, server: WaygateServer | None = None) -> di
         "project_id": c.project_id,
         "owner_user_id": c.owner_user_id,
         "name": c.name,
-        "enabled": c.enabled,
+        "enabled": _is_enabled(c),
         "public_key": c.public_key,
         "private_key_encrypted": c.private_key_encrypted,
         "preshared_key_encrypted": c.preshared_key_encrypted,
@@ -472,13 +483,15 @@ async def create_client_record(server_id: str, project_id: str, client_id: str, 
             raise WaygateClientConflictError()
         if data.get("allowed_destinations") is not None and server.supports_destination_policy is not True:
             raise DestinationPolicyUnsupportedError()
-        # Imports preserve keys. Never bind the same key to two client profiles.
-        duplicate = await session.scalar(select(WaygateClient.id).where(
+        # Imports preserve keys. A policy key must identify exactly one client profile.
+        duplicates = select(WaygateClient.id).where(
             WaygateClient.server_id == server_id,
             WaygateClient.deleted_at.is_(None),
             WaygateClient.public_key == data["public_key"],
-        ).limit(1))
-        if duplicate is not None:
+        )
+        if data.get("allowed_destinations") is None:
+            duplicates = duplicates.where(WaygateClient.allowed_destinations.is_not(None))
+        if await session.scalar(duplicates.limit(1)) is not None:
             raise WaygateClientConflictError("public_key")
         client = WaygateClient(
             id=client_id,
@@ -486,19 +499,18 @@ async def create_client_record(server_id: str, project_id: str, client_id: str, 
             project_id=project_id,
             owner_user_id=data.get("owner_user_id"),
             name=data["name"],
-            enabled=data.get("enabled", True),
             public_key=data["public_key"],
             private_key_encrypted=data["private_key_encrypted"],
             preshared_key_encrypted=data.get("preshared_key_encrypted") or None,
             tunnel_ip=data["tunnel_ip"],
             allowed_ips=data.get("allowed_ips") or [],
-            allowed_destinations=data.get("allowed_destinations"),
             dns=data.get("dns"),
             mtu=data.get("mtu"),
             persistent_keepalive=data.get("persistent_keepalive", 25),
             inherit_dns=data.get("inherit_dns", "dns" not in data),
             inherit_persistent_keepalive=data.get("inherit_persistent_keepalive", "persistent_keepalive" not in data),
         )
+        _set_access(client, enabled=data.get("enabled", True), destinations=data.get("allowed_destinations"))
         session.add(client)
         try:
             await session.commit()
@@ -619,8 +631,6 @@ async def update_client(server_id: str, project_id: str, client_id: str, **field
         for field in (
             "name",
             "owner_user_id",
-            "enabled",
-            "allowed_destinations",
             "dns",
             "mtu",
             "persistent_keepalive",
@@ -629,6 +639,12 @@ async def update_client(server_id: str, project_id: str, client_id: str, **field
         ):
             if field in fields:
                 setattr(client, field, fields[field])
+        if "enabled" in fields or "allowed_destinations" in fields:
+            _set_access(
+                client,
+                enabled=fields.get("enabled", _is_enabled(client)),
+                destinations=fields.get("allowed_destinations", client.allowed_destinations),
+            )
         if fields.get("inherit_dns"):
             client.dns = None
         if fields.get("inherit_persistent_keepalive"):

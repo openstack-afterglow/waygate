@@ -154,10 +154,10 @@ def render_agent_desired_state(
         if not c.get("enabled", True):
             continue
         peer = {
-                "public_key": c["public_key"],
-                "preshared_key": c.get("preshared_key"),
-                "allowed_ips": [f"{c['tunnel_ip']}/32"],
-                "enabled": True,
+            "public_key": c["public_key"],
+            "preshared_key": c.get("preshared_key"),
+            "allowed_ips": [f"{c['tunnel_ip']}/32"],
+            "enabled": True,
         }
         if c.get("allowed_destinations") is not None:
             peer["allowed_destinations"] = c["allowed_destinations"]

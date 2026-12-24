@@ -45,6 +45,13 @@ def test_lifecycle_actions_include_tasks_in_the_expected_order() -> None:
     assert deploy.index("Include precheck tasks") < deploy.index("Include precondition tasks")
     assert reconfigure.index("Include precheck tasks") < reconfigure.index("Include config tasks")
     assert upgrade.index("Include pull tasks") < upgrade.index("Include config tasks")
+    # A pending migration must be applied before any new container starts, in every action that starts one.
+    for action in (deploy, reconfigure, upgrade):
+        assert (
+            action.index("Include config tasks")
+            < action.index("include_tasks: bootstrap_service.yml")
+            < action.index("include_tasks: start.yml")
+        )
     assert upgrade.index("Include config tasks") < upgrade.index("Include bootstrap service tasks")
     assert upgrade.index("Include config tasks") < upgrade.index("Include start tasks")
     assert pull.index("Include Waygate image precheck tasks") < pull.index("Pull | Pull Waygate images")

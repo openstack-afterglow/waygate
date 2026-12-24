@@ -485,7 +485,6 @@ class WaygateAgentRegisterRequest(BaseModel):
 class WaygateAgentPeerState(BaseModel):
     """에이전트가 보고하는 개별 peer 상태 (wg show dump 파싱 결과)."""
 
-    allowed_destinations: DestinationPolicy | None = None
     public_key: str
     last_handshake_at: str | None = None
     rx_bytes: int = 0
@@ -574,6 +573,8 @@ class WaygateAgentDesiredStatePeer(BaseModel):
     preshared_key: str | None = None
     allowed_ips: list[str]
     enabled: bool = True
+    # Present only for a policy peer, and only for an agent that announced support.
+    allowed_destinations: DestinationPolicy | None = None
 
 
 class WaygateAgentDesiredState(BaseModel):

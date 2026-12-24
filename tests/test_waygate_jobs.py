@@ -393,6 +393,9 @@ class _SqlSession:
     async def execute(self, statement):
         return self.session.execute(statement)
 
+    async def scalar(self, statement):
+        return self.session.scalar(statement)
+
     async def commit(self):
         self.session.commit()
 

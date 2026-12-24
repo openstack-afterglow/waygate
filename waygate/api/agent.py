@@ -91,8 +91,8 @@ async def get_desired_state(request: Request, server_id: str):
     # Negotiate on every request: a stale DB flag must never send a policy
     # peer to a legacy binary (including after an agent rollback).
     supported = request.headers.get("X-Waygate-Destination-Policy") == "1"
-    previous = server.get("supports_destination_policy")
-    if (supported and previous is not True) or (not supported and previous is True):
+    # NULL stays NULL until an agent first announces support.
+    if supported is not (server.get("supports_destination_policy") is True):
         await waygate_db.set_destination_policy_support(server_id, supported)
 
     clients = await waygate_db.list_all_active_clients(server_id)

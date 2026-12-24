@@ -115,7 +115,7 @@ flowchart LR
 | [`waygate/models/orm.py`](waygate/models/orm.py) | `WaygateServer`, `WaygateClient`, `WaygateNetworkAttachment`, `WaygateExecutionGrant`, `WaygateJob`, `ResourcePolicy` | MariaDB durable schema와 project/server 관계, 상태, 암호문 필드, client owner와 Trust metadata(토큰·비밀번호 없음)를 정의한다. |
 | [`waygate/agent/`](waygate/agent/) | `waygate_agent.py`, `packages.txt`, `install.sh`, service/sysctl | 하나의 stdlib agent `run` 프로세스가 원하는 상태(15초)와 상태 보고(설정된 1–60초)를 순차 실행한다. Cloud-init과 이미지 builder가 같은 asset을 설치한다. 반복 timer와 별도 report/reconcile CLI는 없다. |
 | [`waygate/templates/waygate_agent.yaml.j2`](waygate/templates/waygate_agent.yaml.j2) | per-server config and boot commands | 두 모드 모두 root-only JSON과 현재 agent asset을 쓴다. Boot에서 기존 timer/service를 중지하지 못하면 `set -eu`로 fail-closed되어 registration/new service activation을 진행하지 않는다. 정상 경로는 register 후 하나의 systemd service를 활성화한다; cloud-init 모드는 package도 설치한다.
-| [`waygate/migrations/`](waygate/migrations/) | `001_baseline` through `008_gateway_sizing_and_attachment_routes` | Immutable checksummed manifest; 003 adds client settings, 004 preserves old overrides, 005 adds nullable owner_user_id without inferring legacy ownership or changing key material, 006 adds `waygate_execution_grants` plus unique/foreign-keyed `waygate_jobs.execution_grant_id`, 007 adds caller_trust execution-mode columns, 008 adds nullable `waygate_servers.expected_clients`/`flavor_tier` and `waygate_network_attachments.allowed_ips` JSON backfilled to `[cidr]` (empty for NULL cidr) so existing client routing is unchanged. |
+| [`waygate/migrations/`](waygate/migrations/) | `001_baseline` through `009_destination_policy` | Immutable checksummed manifest; 003 adds client settings, 004 preserves old overrides, 005 adds nullable owner_user_id without inferring legacy ownership or changing key material, 006 adds `waygate_execution_grants` plus unique/foreign-keyed `waygate_jobs.execution_grant_id`, 007 adds caller_trust execution-mode columns, 008 adds nullable `waygate_servers.expected_clients`/`flavor_tier` and `waygate_network_attachments.allowed_ips` JSON backfilled to `[cidr]` (empty for NULL cidr) so existing client routing is unchanged. |
 | [`deploy/image/packer/`](deploy/image/packer/), [`deploy/image/packer/openstack/`](deploy/image/packer/openstack/), [`scripts/build_gateway_image.sh`](scripts/build_gateway_image.sh), [`scripts/upload_gateway_image.sh`](scripts/upload_gateway_image.sh) | QEMU/native OpenStack build selection, shared provisioning, manifest/metadata, optional QCOW2 upload | Both builders install the same Ubuntu amd64 agent assets. Native OpenStack uses a temporary Nova VM/keypair and produces a Glance image with required properties; QEMU produces a local QCOW2 for separate upload. |
 | [`sdk/waygate_sdk/proxy.py`](sdk/waygate_sdk/proxy.py) | `Proxy` | OpenStack SDK service proxy로 `/v1/servers`, client, network, migration, admin policy API를 호출한다. |
 | [`sdk/waygate_sdk/service.py`](sdk/waygate_sdk/service.py) | `WaygateService` | service type `waygate`, version `1`과 `Proxy`를 SDK에 등록한다. |
@@ -167,11 +167,46 @@ Status storage is observational, not optional acknowledgement: successful `SETEX
 
 Client/attachment admission locks the same parent row as delete enqueue/finalization, so a stale ACTIVE response cannot create dependent rows after deletion starts. Individual client deletion also disables the peer and erases stored private/preshared ciphertext; its public key and audit timestamps remain. The server finalization guard rejects pending attachment creation and retained port IDs rather than hiding leaked cloud resources. Terminal deleted server rows reject late status updates.
 
+### Client별 목적지 정책
+
+`allowed_destinations`가 `null`이면 기존 routing 그대로다. 목록이면 gateway가 그 client의 tunnel IP를 목록의 목적지로만 전달한다. Client 파일의 `AllowedIPs`는 편의 설정일 뿐 보안 경계가 아니다.
+
+**입력.** 최대 50개의 `{cidr, protocol: tcp|udp|any, ports}`. `cidr`는 canonical IPv4이며 `/0`과 tunnel subnet overlap은 거부한다. `ports`는 `null` 또는 1–32개이고 `any`와 함께 쓸 수 없다. Agent도 같은 규칙을 다시 검증한다.
+
+**지원 협상.** Agent는 desired-state 요청마다 `X-Waygate-Destination-Policy: 1`을 보낸다. API는 인증 뒤 결과를 `waygate_servers.supports_destination_policy`에 저장한다. Header가 없는 요청에는 DB 값과 무관하게 정책 peer를 빼고 응답하며, `true`였다면 `false`로 바꾼다.
+
+**적용 순서(`reconcile_peers`).**
+
+1. 정책 peer를 제외한 `/etc/wireguard/wg0.conf`를 저장한다. Boot 때 `wg-quick`은 이 파일만 읽으므로 agent의 첫 poll 전에는 정책 peer가 없다.
+2. 새로 생겼거나 tunnel IP가 바뀌었거나 없어진 정책 peer를 `wg set ... remove`로 제거한다. 기준은 `/etc/waygate/destination-policy.json` 기록이다.
+3. `iptables-restore --noflush` 한 번으로 모든 정책 규칙을 원자적으로 교체한다. 변하지 않은 peer는 연결을 유지한 채 새 규칙을 받는다.
+4. 기록을 저장하고 `wg syncconf`로 정책 peer를 추가한다.
+
+실패하면 정책 peer를 제거하고 일반 client만 동기화하며, 다음 poll에서 재시도한다. Peer 제거마저 실패하면 `wg0`를 내린다.
+
+**규칙 순서.** `FORWARD`의 맨 앞 두 규칙이 `wg0` 입력과 출력을 `WAYGATE-POLICY`로, `INPUT`의 첫 규칙이 `wg0` 입력을 `WAYGATE-POLICY-INPUT`으로 보낸다. `WAYGATE-POLICY`는 정책 client별 chain `WAYGATE-P-<tunnel IP hex>`로 분기한다. Client chain의 순서는 다음과 같다.
+
+1. `wg0`→`wg0`(client 간) DROP
+2. 목적지별 원방향 `NEW,ESTABLISHED` ACCEPT, 응답 방향 `ESTABLISHED` ACCEPT, 자기 flow의 ICMP 오류 ACCEPT
+3. 나머지 DROP
+
+일반 `ESTABLISHED` 허용이 없으므로 제거된 목적지의 열린 연결도 다음 packet부터 막힌다. 일반 client는 어느 분기에도 걸리지 않고 기존 규칙으로 간다. IPv6는 peer의 WireGuard `AllowedIPs`가 IPv4 `/32` 하나뿐이라 kernel이 버린다.
+
+**구버전 API와 DB.** 정책 client는 DB에서 `enabled=0`이고 실제 상태는 `policy_enabled`에 있다. `ck_waygate_client_policy_enabled`가 이를 강제한다. 따라서 migration 009 이전 API가 rollback이나 혼합 rollout으로 응답해도 정책 client는 무제한이 되지 않고 끊긴다. 모든 API replica를 교체한 뒤 정책을 사용한다.
+
+**한계.** 정책 변경은 다음 poll(최대 약 15초)에 적용된다. VM이 꺼져 있는 동안 처음 정책을 받은 client는 저장된 파일 때문에 boot 후 첫 성공한 poll까지 열려 있다. 일반 client와 정책 client 사이를 전환하면 peer가 다시 등록되어 client 재연결에 약 15초가 걸린다. 외부 도구가 iptables를 비우면 다음 poll에 복구된다. API에 연결할 수 없는 상태로 재부팅하면 정책 client는 연결되지 않는다.
+
+**기존 VM.** Agent는 cloud-init이 VM 생성 때 설치하며 자동 갱신 경로는 없다. 기존 gateway는 `supports_destination_policy`가 `true`가 아니므로 정책을 거부한다. 지원 경로는 gateway 재생성이다. Export/import로 client key는 유지할 수 있지만 server key와 endpoint가 바뀌므로 `.conf`를 다시 배포해야 한다.
+
+**검증.** `uv run pytest tests/test_destination_policy.py`. 실제 packet 검증은 `tests/destination_policy_smoke.py`의 docstring대로 일회용 privileged container에서 실행한다. CI에는 포함되지 않는다.
+
 ### 네트워크 attach/detach
 
 `POST /v1/servers/{server_id}/networks`는 ACTIVE VM과 project-owned 또는 Neutron이 `shared`/`router:external`로 표시한 network(관리 project 소유 provider network 포함)를 확인하고 첫 IPv4 또는 지정 subnet의 ID/CIDR을 선택한다. 그 외 foreign tenant network는 부재와 같은 404다. Neutron이 caller scope에서 보여주는지와 port 생성 policy는 계속 native가 결정한다. Attachment는 물리 interface만 의미한다: optional `allowed_ips`(기본 `[]`, canonical CIDR, 최대 64, `/0` 금지, tunnel subnet overlap 금지, IPv4/IPv6, 중복 제거)는 별도 client route 설정이며 subnet CIDR을 자동으로 광고하지 않는다. `PATCH .../networks/{attachment_id}` `{allowed_ips}`는 ACTIVE attachment의 route만 교체하고(인터페이스·NAT·Trust 무관) 다음 config 다운로드부터 반영된다. `waygate_network.attach_network()`은 `fixed_ips=[{"subnet_id": ...}]`로 explicit Neutron port를 만들고 그 port ID로 Nova server interface를 생성한 뒤 `WaygateNetworkAttachment(status=ACTIVE, port_id, subnet_id, cidr, allowed_ips)`를 저장한다. port 생성 또는 interface attach가 실패하면 생성한 port와 attachment row를 rollback하며, port 삭제까지 실패한 경우 복구 가능한 `ERROR` row와 `port_id`를 남긴다. 에이전트의 다음 reconcile은 attachment CIDR을 `nat_networks`로 받아 tunnel source를 해당 NIC로 `MASQUERADE`한다(route 설정과 무관). `DELETE .../networks/{attachment_id}`는 interface detach 뒤 port를 명시적으로 삭제하고 성공한 경우에만 attachment row를 지운다. interface가 이미 없어도 port cleanup을 계속하지만 port 삭제 실패는 row를 `ERROR`로 보존하고 요청을 실패시킨다.
 
 ### Export/import
+
+정책 client가 있는 bundle은 `version: 2`이고 없으면 1이다. v2 entry에 `allowed_destinations`가 없거나 v1 entry에 정책이 있으면 건너뛴다. 대상 gateway가 정책을 지원하지 않으면 해당 client를 `destination_policy_unsupported`로 건너뛰며 무제한 client로 가져오지 않는다.
 
 `POST .../export`는 client와 network attachment를 passphrase 기반 `scrypt`/AES-GCM bundle로 만든다. 상속 중인 client의 DNS/keepalive는 출발 server의 현재 유효값으로 계산해 명시 설정으로 고정한다. 다른 server로 import하면 대상의 다른 기본값이 기존 설정을 바꾸지 않으며 client private key/PSK/MTU도 보존한다. 이전 bundle은 기본 keepalive 25로 읽는다. 충돌/잘못된 항목은 결과의 `skipped`로 돌려줄 수 있고 network attachment는 재생성하지 않으므로 대상 환경에서 별도 attach가 필요하다.
 
@@ -285,6 +320,7 @@ Offline syntax check: `packer validate -syntax-only deploy/image/packer/openstac
 ### Bootstrap, migration, health, 관측
 
 - Verify checksum-verified migrations 001–006 from [`waygate/migrations/manifest.txt`](waygate/migrations/manifest.txt) are complete before updated API/worker processes. The 2026-10-14 read-only production ledger already matched all six entries; 0.3.4 adds no migration. On an older schema only, back up DB and apply missing migrations with `uv run waygate-migrate --database-url "$WAYGATE_DATABASE_URL" --apply`. 001–004 identities are unchanged; 005 adds nullable `owner_user_id`, leaving old rows unassigned and credentials unchanged; 006 adds `waygate_execution_grants` and the unique, foreign-keyed `waygate_jobs.execution_grant_id` (old jobs stay NULL and fail authorization when claimed, so drain the queue before cutover). The CLI is MariaDB-specific; do not run it against SQLite. New code must not run against a pre-006 schema; Kolla `reconfigure` does not migrate.
+- Migration `009_destination_policy` (unreleased) adds nullable `waygate_clients.allowed_destinations`/`policy_enabled`, `waygate_servers.supports_destination_policy` and a CHECK that keeps policy clients disabled for older API processes. No backfill. Kolla `deploy`, `reconfigure` and `upgrade` all run the bootstrap after config and before start.
 - Migration `008_gateway_sizing_and_attachment_routes` shipped in 0.3.8 and was applied in the 2026-11-09 DMSLAB rollout. It adds nullable `waygate_servers.expected_clients`/`flavor_tier` and `waygate_network_attachments.allowed_ips` JSON, then backfills every existing attachment to `JSON_ARRAY(cidr)` (`[]` when cidr is NULL), preserving prior route behavior. New installs/upgrades must apply 008 before API/worker startup. 0.3.9 adds no migration.
 - migration runner는 `schema_migrations` ledger에 logical ID/path/SHA-256/applied time을 기록하며 적용된 identity가 변하면 실패한다. DB schema가 먼저 준비되지 않으면 API/worker는 정상 동작하지 않는다.
 - `/v1/health`의 `{"status":"ok"}`는 프로세스 route가 응답한다는 뜻뿐이다. DB·Redis·Keystone·Neutron·Nova 연결 readiness나 agent 상태를 확인하지 않는다.
@@ -458,6 +494,7 @@ python3 scripts/check_architecture.py --staged
 | agent bearer/desired-state/reconcile/image build | [`waygate/api/agent.py`](waygate/api/agent.py), [`waygate/services/agent_auth.py`](waygate/services/agent_auth.py), [`waygate/agent/`](waygate/agent/), [`deploy/image/packer/`](deploy/image/packer/) | bearer trust boundary, config-file persistence, gateway Address, shared installer/package assets, image property guard, migration 002 and agent/live tests |
 | agent telemetry/diagnostics verdict | [`waygate/services/agent_telemetry.py`](waygate/services/agent_telemetry.py), [`waygate/api/servers.py`](waygate/api/servers.py), [`waygate/templates/waygate_agent.yaml.j2`](waygate/templates/waygate_agent.yaml.j2) | non-blocking best-effort writes, server receive times only, unknown peer state on failed `wg show`, verdict thresholds/hint codes, fail-closed stale-image agent replacement, `tests/test_agent_diagnostics.py`, `tests/test_agent_assets.py` |
 | client keys/config/IPAM | [`waygate/api/clients.py`](waygate/api/clients.py), [`waygate/services/config_render.py`](waygate/services/config_render.py), [`waygate/services/keys.py`](waygate/services/keys.py) | encrypted storage/config contract, `tests/test_waygate_clients.py`, `tests/test_waygate_crypto.py` |
+| client destination policy | [`waygate/agent/waygate_agent.py`](waygate/agent/waygate_agent.py), [`waygate/api/agent.py`](waygate/api/agent.py), [`waygate/api/clients.py`](waygate/api/clients.py), [`waygate/services/store.py`](waygate/services/store.py), [`waygate/services/migration.py`](waygate/services/migration.py) | peer never active without rules, support negotiation, `enabled`/`policy_enabled` split, bundle version 2; [`tests/test_destination_policy.py`](tests/test_destination_policy.py), [`tests/destination_policy_smoke.py`](tests/destination_policy_smoke.py) |
 | network attachment/NAT/client routes | [`waygate/api/attachments.py`](waygate/api/attachments.py), [`waygate/services/network.py`](waygate/services/network.py), [`waygate/services/store.py`](waygate/services/store.py), [`waygate/migrations/008_gateway_sizing_and_attachment_routes.sql`](waygate/migrations/008_gateway_sizing_and_attachment_routes.sql) | attachment state/CIDR/SNAT limits, shared/external attach rule, route validation and legacy `[cidr]` backfill/NULL fallback, response-loss port lookup and fail-closed unresolved intent, cancellation drain, `tests/test_waygate_network.py`, `tests/test_waygate_attachment_routes.py`, `tests/test_migrations.py` |
 | resource policy 또는 server snapshot | [`waygate/services/resource_policies.py`](waygate/services/resource_policies.py), [`waygate/api/resource_policies.py`](waygate/api/resource_policies.py), [`waygate/api/servers.py`](waygate/api/servers.py) | policy keys/constraints/snapshot 설명, `expected_clients` tier threshold and `waygate.flavor_large` fallback, `tests/test_waygate_provisioner.py`, `tests/test_waygate_attachment_routes.py` |
 | migration/export/import | [`waygate/api/migration.py`](waygate/api/migration.py), [`waygate/services/migration.py`](waygate/services/migration.py) | bundle/key/network recreation limit, `tests/test_waygate_migration.py` |
@@ -487,9 +524,9 @@ python3 scripts/check_architecture.py --staged
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "18addc0e46414cb91ec1895d0a929dc6130d35edabc7ef06a7d4628801b8503a",
-  "reviewed_at": "2026-12-22T11:00:16Z",
-  "summary": "Reviewed waygate/auth.py, waygate/policy.py, API clients/servers/policy, native service grade HTTP tests and spec: regression coverage and documentation only; no runtime or schema change."
+  "source_sha256": "5e7308e4ab6ce00d3c11ea1aad40c911b4df1bd73868a887a689995ba95736ac",
+  "reviewed_at": "2026-12-24T16:12:00Z",
+  "summary": "Per-client destination policy: reviewed agent reconcile/filter ordering, desired-state negotiation, client/server API, store enabled/policy_enabled split, bundle v2, migration 009, Kolla reconfigure bootstrap and tests; code map, runtime flow, migration and change guide updated."
 }
 ```
 <!-- architecture-review:end -->

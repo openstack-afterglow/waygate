@@ -806,6 +806,9 @@ class _FakeSession:
     async def rollback(self):
         self._pending = None
 
+    async def scalar(self, stmt):
+        return None
+
     async def execute(self, stmt):
         result = MagicMock()
         if stmt.column_descriptions[0]["entity"].__name__ == "WaygateServer":
