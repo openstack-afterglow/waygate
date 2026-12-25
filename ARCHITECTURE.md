@@ -524,9 +524,9 @@ python3 scripts/check_architecture.py --staged
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "5e7308e4ab6ce00d3c11ea1aad40c911b4df1bd73868a887a689995ba95736ac",
-  "reviewed_at": "2026-12-24T16:12:00Z",
-  "summary": "Per-client destination policy: reviewed agent reconcile/filter ordering, desired-state negotiation, client/server API, store enabled/policy_enabled split, bundle v2, migration 009, Kolla reconfigure bootstrap and tests; code map, runtime flow, migration and change guide updated."
+  "source_sha256": "04614e3c39b752f433e7f415a4081aa91192a2072ee091a52e89ac8dad67aa83",
+  "reviewed_at": "2026-12-25T10:10:41Z",
+  "summary": "Release 0.3.10; per-client destination policy"
 }
 ```
 <!-- architecture-review:end -->

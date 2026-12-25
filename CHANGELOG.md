@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.10 — per-client destination policy (2026-12-25 UTC)
 
 ### 한국어
 - **추가(client별 목적지 정책):** client `POST`/`PATCH`와 응답에 `allowed_destinations`를 추가했다. `null`(기본)은 기존 동작이고, 목록이면 gateway VM의 iptables가 그 client를 해당 IPv4 CIDR/protocol/port로만 전달한다. 빈 목록은 모두 차단한다. 다른 client와 gateway 자체로 가는 traffic도 차단한다. 열린 연결도 매 packet 검사하므로 제거된 목적지는 즉시 끊긴다. 정책 client의 `.conf` `AllowedIPs`는 목적지 CIDR과 gateway tunnel `/32`뿐이다.
