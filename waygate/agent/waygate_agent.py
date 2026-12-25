@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -27,10 +28,17 @@ WG_CONF = "/etc/wireguard/wg0.conf"
 PRIVATE_KEY_PATH = "/etc/wireguard/privatekey"
 PUBLIC_KEY_PATH = "/etc/wireguard/publickey"
 NAT_CHAIN = "WAYGATE-NAT"
+POLICY_CHAIN = "WAYGATE-POLICY"
+LOCAL_POLICY_CHAIN = "WAYGATE-POLICY-INPUT"
+CLIENT_CHAIN_PREFIX = "WAYGATE-P-"  # + tunnel IPv4 as 8 hex digits
+POLICY_JOURNAL = "/etc/waygate/destination-policy.json"
+POLICY_HEADER = "X-Waygate-Destination-Policy"
 LOG = "/var/log/waygate-agent.log"
 _UTC = timezone.utc  # noqa: UP017 - gateway images may run Python 3.10.
 # Outcome of the latest reconcile in this process; reported as diagnostics.
 _RECONCILE = {"ok": None, "error": None}
+# Set when wg0 itself had to be taken down because policy peers could not be removed.
+_LINK = {"down": False}
 
 
 def _sync_config_directory(path) -> None:
@@ -120,6 +128,8 @@ def log(msg: str) -> None:
 
 def http_request(cfg, url: str, method: str = "GET", body: dict | None = None) -> tuple[int | None, dict | None]:
     headers = {"Authorization": f"Bearer {cfg['bootstrap_token']}"}
+    if method == "GET" and url == cfg.get("desired_state_url"):
+        headers[POLICY_HEADER] = "1"
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -150,9 +160,9 @@ def adopt_next_token(cfg: dict, desired: dict) -> bool:
     return True
 
 
-def write_wg_conf(cfg: dict, private_key: str, desired: dict) -> None:
-    lines = interface_section(cfg, private_key)
-    for peer in desired.get("peers", []):
+def peer_sections(peers: list[dict]) -> list[str]:
+    lines = []
+    for peer in peers:
         if not peer.get("enabled", True):
             continue
         lines.append("[Peer]")
@@ -163,26 +173,43 @@ def write_wg_conf(cfg: dict, private_key: str, desired: dict) -> None:
         lines.append(f"AllowedIPs = {allowed}")
         lines.append("")
 
-    fd = os.open(WG_CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        os.fchmod(f.fileno(), 0o600)
-        f.write("\n".join(lines))
+    return lines
 
 
-def syncconf() -> bool:
+def write_wg_conf(cfg: dict, private_key: str, desired: dict) -> None:
+    # wg-quick runs before the agent. No peer with a policy can exist at boot
+    # (or on an independent wg-quick restart) until this agent installs rules.
+    unrestricted = [peer for peer in desired.get("peers", []) if peer.get("allowed_destinations") is None]
+    lines = interface_section(cfg, private_key) + peer_sections(unrestricted)
+    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(WG_CONF), delete=False) as f:
+        temporary = f.name
+        try:
+            f.write("\n".join(lines))
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(temporary, WG_CONF)
+            _sync_config_directory(WG_CONF)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def syncconf(policy_peers: list[dict] | None = None) -> bool:
     strip = subprocess.run(["wg-quick", "strip", WG_IFACE], capture_output=True, text=True, check=False)
     if strip.returncode != 0:
-        log(f"wg-quick strip 실패: {strip.stderr.strip()}")
+        log("wg-quick strip failed")
         return False
     sync = subprocess.run(
         ["wg", "syncconf", WG_IFACE, "/dev/stdin"],
-        input=strip.stdout,
+        input=strip.stdout + "\n" + "\n".join(peer_sections(policy_peers or [])),
         capture_output=True,
         text=True,
         check=False,
     )
     if sync.returncode != 0:
-        log(f"wg syncconf 실패: {sync.stderr.strip()}")
+        log("wg syncconf failed")
         return False
     return True
 
@@ -292,6 +319,185 @@ def apply_masquerade(tunnel_cidr: str, nat_networks: list) -> None:
         )
 
 
+def validate_policy_peers(desired: dict, tunnel_cidr: str) -> tuple[dict, dict]:
+    """Validate the wire policy again before using it in wg or iptables-restore."""
+    peers = [p for p in desired.get("peers", []) if p.get("enabled", True)]
+    policies = [p for p in peers if p.get("allowed_destinations") is not None]
+    if not policies:
+        return {}, {}
+    tunnel = ipaddress.IPv4Network(tunnel_cidr, strict=False)
+    keys = [p["public_key"] for p in peers]
+    addresses = [address for p in peers for address in p["allowed_ips"]]
+    if len(set(addresses)) != len(addresses) or len(set(keys)) != len(keys):
+        raise ValueError("ambiguous WireGuard peers")
+    rules, selected = {}, {}
+    for peer in peers:
+        (raw_address,) = peer["allowed_ips"]
+        address = ipaddress.IPv4Network(raw_address)
+        if str(address) != raw_address or address.prefixlen != 32 or not address.subnet_of(tunnel):
+            raise ValueError("peer needs a single IPv4 tunnel /32")
+        if peer.get("allowed_destinations") is None:
+            continue
+        entries = peer["allowed_destinations"]
+        if not isinstance(entries, list) or len(entries) > 50:
+            raise ValueError("invalid destination policy size")
+        for entry in entries:
+            cidr = ipaddress.IPv4Network(entry["cidr"])
+            if str(cidr) != entry["cidr"] or not cidr.prefixlen or cidr.overlaps(tunnel):
+                raise ValueError("invalid policy destination")
+            protocol, ports = entry["protocol"], entry.get("ports")
+            if protocol not in ("any", "tcp", "udp"):
+                raise ValueError("invalid policy protocol")
+            if ports is not None and (
+                protocol == "any" or not isinstance(ports, list) or not 1 <= len(ports) <= 32
+                or any(type(port) is not int or not 1 <= port <= 65535 for port in ports)
+            ):
+                raise ValueError("invalid policy ports")
+        rules[raw_address] = entries
+        selected[peer["public_key"]] = peer
+    return rules, selected
+
+
+def _client_chain(address: str) -> str:
+    return f"{CLIENT_CHAIN_PREFIX}{int(ipaddress.IPv4Network(address).network_address):08X}"
+
+
+def _policy_rules(policies: dict) -> list[str]:
+    """iptables-restore lines: one chain per policy client, entered for both directions.
+
+    There is deliberately no blanket ESTABLISHED accept. Every packet has to match
+    today's policy, so removing a destination also stops its open connections.
+    """
+    rules = []
+    for address, entries in sorted(policies.items()):
+        chain = f"-A {_client_chain(address)}"
+        rules += [
+            f"-A {LOCAL_POLICY_CHAIN} -s {address} -j DROP",
+            f"-A {POLICY_CHAIN} -i {WG_IFACE} -s {address} -j {_client_chain(address)}",
+            f"-A {POLICY_CHAIN} -o {WG_IFACE} -d {address} -j {_client_chain(address)}",
+            f"{chain} -i {WG_IFACE} -o {WG_IFACE} -j DROP",
+        ]
+        for entry in entries:
+            cidr, protocol = entry["cidr"], entry["protocol"]
+            proto = "" if protocol == "any" else f" -p {protocol}"
+            ctproto = "" if protocol == "any" else f" --ctproto {protocol}"
+            orig = f"--ctorigsrc {address} --ctorigdst {cidr}{ctproto}"
+            ports = sorted(set(entry.get("ports") or []))
+            # multiport accepts at most 15 ports in one rule.
+            for group in [ports[n : n + 15] for n in range(0, len(ports), 15)] or [[]]:
+                listed = ",".join(map(str, group))
+                dport = f" -m multiport --dports {listed}" if group else ""
+                sport = f" -m multiport --sports {listed}" if group else ""
+                rules += [
+                    f"{chain} -i {WG_IFACE} -d {cidr}{proto}{dport} -m conntrack --ctdir ORIGINAL "
+                    f"--ctstate NEW,ESTABLISHED {orig} -j ACCEPT",
+                    f"{chain} -o {WG_IFACE} -s {cidr}{proto}{sport} -m conntrack --ctdir REPLY "
+                    f"--ctstate ESTABLISHED {orig} -j ACCEPT",
+                ]
+            # ICMP errors about the client's own flows (path MTU, port unreachable).
+            rules.append(f"{chain} -o {WG_IFACE} -p icmp -m conntrack --ctstate RELATED {orig} -j ACCEPT")
+        rules.append(f"{chain} -j DROP")
+    return rules
+
+
+def install_destination_policy(policies: dict) -> None:
+    """Replace only Waygate's filter rules and put its jumps first, in one commit."""
+    snapshot = subprocess.run(["iptables", "-w", "5", "-S"], capture_output=True, text=True, check=True)
+    existing = snapshot.stdout.splitlines()
+    chains = {_client_chain(address) for address in policies}
+    stale = {line[3:] for line in existing if line.startswith(f"-N {CLIENT_CHAIN_PREFIX}")} - chains
+    # With --noflush a ":chain" line creates or empties only that chain.
+    transaction = ["*filter"]
+    transaction += [f":{chain} - [0:0]" for chain in (POLICY_CHAIN, LOCAL_POLICY_CHAIN, *sorted(chains | stale))]
+    for parent, direction, chain in (
+        ("FORWARD", "-i", POLICY_CHAIN),
+        ("FORWARD", "-o", POLICY_CHAIN),
+        ("INPUT", "-i", LOCAL_POLICY_CHAIN),
+    ):
+        match = f"{direction} {WG_IFACE} -j {chain}"
+        transaction += [f"-D {parent} {match}" for line in existing if line == f"-A {parent} {match}"]
+        transaction.append(f"-I {parent} 1 {match}")
+    transaction += _policy_rules(policies)
+    transaction += [f"-X {chain}" for chain in sorted(stale)]
+    transaction += ["COMMIT", ""]
+    subprocess.run(
+        ["iptables-restore", "--wait", "5", "--noflush"],
+        input="\n".join(transaction),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _remove_policy_peers(keys) -> None:
+    if keys:
+        command = ["wg", "set", WG_IFACE]
+        for key in sorted(keys):
+            command.extend(("peer", key, "remove"))
+        subprocess.run(command, capture_output=True, check=True)
+
+
+def _quarantine_policy_peers(keys) -> None:
+    try:
+        _remove_policy_peers(keys)
+    except (OSError, subprocess.SubprocessError):
+        # If selective removal itself failed, prefer downtime to a bypass.
+        _LINK["down"] = True
+        subprocess.run(["ip", "link", "set", "dev", WG_IFACE, "down"], capture_output=True, check=True)
+
+
+def _load_policy_journal() -> dict | None:
+    """Policy peers this gateway may have active; None when the record is unreadable."""
+    try:
+        journal = load_config(POLICY_JOURNAL)
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        return None
+    return journal if isinstance(journal, dict) else None
+
+
+def reconcile_peers(cfg: dict, private: str, desired: dict) -> bool:
+    """Apply peers so that a policy peer is never active without its filter rules.
+
+    Order: saved boot config without policy peers -> remove new, changed and obsolete
+    policy peers -> replace all rules atomically -> journal -> admit policy peers.
+    Unchanged policy peers stay connected; they move from old to new rules in one commit.
+    """
+    upcoming = {p["public_key"] for p in desired.get("peers", []) if p.get("allowed_destinations") is not None}
+    previous = _load_policy_journal()
+    if not (upcoming or previous or previous is None or _LINK["down"]):
+        write_wg_conf(cfg, private, desired)
+        return syncconf()
+    try:
+        write_wg_conf(cfg, private, desired)
+        if previous is None:
+            # Unknown history: drop every policy peer before touching the rules.
+            log("destination policy record unreadable; reconnecting policy peers")
+            if not syncconf():
+                raise OSError("wg syncconf failed")
+            previous = {}
+        rules, admitted = validate_policy_peers(desired, cfg["tunnel_cidr"])
+        current = {key: peer["allowed_ips"][0] for key, peer in admitted.items()}
+        _remove_policy_peers({k for k in previous.keys() | current.keys() if previous.get(k) != current.get(k)})
+        install_destination_policy(rules)
+        if current != previous:
+            save_config(current, POLICY_JOURNAL)
+        if not syncconf(list(admitted.values())):
+            raise OSError("wg syncconf failed")
+        if _LINK["down"]:
+            subprocess.run(["ip", "link", "set", "dev", WG_IFACE, "up"], capture_output=True, check=True)
+            _LINK["down"] = False
+        return True
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        log(f"destination policy not applied ({type(exc).__name__}); policy peers stay disconnected")
+        _quarantine_policy_peers((previous or {}).keys() | upcoming)
+        # Clients without a policy still follow the desired state.
+        write_wg_conf(cfg, private, desired)
+        syncconf()
+        return False
+
+
 def cmd_register(cfg: dict) -> int:
     private, public = ensure_keypair()
     write_wg_conf(cfg, private, {"peers": []})
@@ -322,8 +528,7 @@ def cmd_reconcile(cfg: dict) -> int:
         adopt_next_token(cfg, desired)
         with open(PRIVATE_KEY_PATH) as f:
             private = f.read().strip()
-        write_wg_conf(cfg, private, desired)
-        synced = syncconf()
+        synced = reconcile_peers(cfg, private, desired)
         nat_networks = desired.get("nat_networks", []) or []
         if nat_networks:
             bring_up_hotplug_nics()

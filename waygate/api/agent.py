@@ -7,6 +7,7 @@ request.state.token_info 가 설정되지 않아 activity_audit_middleware 는 �
 """
 
 import logging
+from collections import Counter
 
 from fastapi import APIRouter, HTTPException, Request
 from slowapi.util import get_remote_address
@@ -75,7 +76,9 @@ async def register_waygate_agent(
     waygate_agent_telemetry.observe_register(server_id)
 
 
-@router.get("/{server_id}/agent/desired-state", response_model=WaygateAgentDesiredState)
+@router.get(
+    "/{server_id}/agent/desired-state", response_model=WaygateAgentDesiredState, response_model_exclude_unset=True,
+)
 @limiter.limit("120/minute")
 async def get_desired_state(request: Request, server_id: str):
     """에이전트가 주기적으로 폴링하는 desired-state (peer 목록 + 설정)."""
@@ -85,11 +88,27 @@ async def get_desired_state(request: Request, server_id: str):
     if not server:
         raise HTTPException(status_code=404, detail="Waygate 서버를 찾을 수 없습니다")
 
+    # Negotiate on every request: a stale DB flag must never send a policy
+    # peer to a legacy binary (including after an agent rollback).
+    supported = request.headers.get("X-Waygate-Destination-Policy") == "1"
+    # NULL stays NULL until an agent first announces support.
+    if supported is not (server.get("supports_destination_policy") is True):
+        await waygate_db.set_destination_policy_support(server_id, supported)
+
     clients = await waygate_db.list_all_active_clients(server_id)
+    key_counts = Counter(c["public_key"] for c in clients)
+    # Legacy imports could have duplicated keys. Quarantine all rows for an
+    # ambiguous identity if any row for that key is subject to policy.
+    ambiguous = {
+        c["public_key"] for c in clients
+        if c.get("allowed_destinations") is not None and key_counts[c["public_key"]] > 1
+    }
     from waygate.services import k3s_crypto
 
     client_payload = []
     for c in clients:
+        if c["public_key"] in ambiguous or (not supported and c.get("allowed_destinations") is not None):
+            continue
         preshared_key = None
         if c.get("preshared_key_encrypted"):
             try:
@@ -104,6 +123,7 @@ async def get_desired_state(request: Request, server_id: str):
                 "preshared_key": preshared_key,
                 "tunnel_ip": c["tunnel_ip"],
                 "enabled": c["enabled"],
+                "allowed_destinations": c.get("allowed_destinations"),
             }
         )
 

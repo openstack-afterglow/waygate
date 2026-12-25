@@ -2,7 +2,19 @@
 
 from datetime import UTC, datetime
 
-from sqlalchemy import BOOLEAN, CHAR, INT, JSON, TEXT, VARCHAR, DateTime, ForeignKey, Index, UniqueConstraint
+from sqlalchemy import (
+    BOOLEAN,
+    CHAR,
+    INT,
+    JSON,
+    TEXT,
+    VARCHAR,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from waygate.db import Base
@@ -48,6 +60,7 @@ class WaygateServer(Base):
     # Requested client count at create (NULL for older servers) and the applied flavor tier.
     expected_clients: Mapped[int | None] = mapped_column(INT, nullable=True)
     flavor_tier: Mapped[str | None] = mapped_column(VARCHAR(16), nullable=True)
+    supports_destination_policy: Mapped[bool | None] = mapped_column(BOOLEAN)
 
     # 에이전트 제어채널 자격증명 — AES-256-GCM 암호화 저장(도메인 wg_agent_token).
     # Redis(휘발성)가 아니라 여기에 durable 하게 보관해, Redis eviction/재시작이나 이전
@@ -119,6 +132,10 @@ class WaygateClient(Base):
     # 여러 번 허용됨). list_clients/list_all_active_clients 등 조회 경로는 전부
     # deleted_at IS NULL 필터를 거치므로, 활성 클라이언트의 name/tunnel_ip는 항상 non-null이다.
     tunnel_ip: Mapped[str | None] = mapped_column(VARCHAR(45))
+    # NULL = no gateway policy. With a policy, `enabled` is always false and `policy_enabled`
+    # holds the real state, so an API older than migration 009 never sends this peer to an agent.
+    allowed_destinations: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+    policy_enabled: Mapped[bool | None] = mapped_column(BOOLEAN)
     allowed_ips: Mapped[list | None] = mapped_column(JSON, nullable=True)  # 클라이언트→서버 방향 route 대상
     dns: Mapped[str | None] = mapped_column(VARCHAR(255))
     mtu: Mapped[int | None] = mapped_column(INT)
@@ -141,6 +158,7 @@ class WaygateClient(Base):
     __table_args__ = (
         UniqueConstraint("server_id", "tunnel_ip", name="uq_waygate_client_server_tunnel_ip"),
         UniqueConstraint("server_id", "name", name="uq_waygate_client_server_name"),
+        CheckConstraint("allowed_destinations IS NULL OR enabled = 0", name="ck_waygate_client_policy_enabled"),
         Index("idx_waygate_client_project_created", "project_id", "created_at"),
     )
 

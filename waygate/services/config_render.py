@@ -86,6 +86,8 @@ def render_client_conf(
     listen_port: int,
     allowed_ips: list[str],
     attachment_routes: list[str] | None = None,
+    allowed_destinations: list[dict] | None = None,
+    tunnel_cidr: str | None = None,
     mtu: int | None = None,
     persistent_keepalive: int = 25,
     preshared_key: str | None = None,
@@ -96,8 +98,14 @@ def render_client_conf(
     (attachment_routes). Attachment 의 물리 subnet CIDR(NAT 대상)은 더 이상 자동으로 광고하지 않는다.
     순서를 보존하며 중복은 제거한다.
     """
+    if allowed_destinations is not None:
+        if tunnel_cidr is None:
+            raise ValueError("a policy profile requires a tunnel CIDR")
+        routes = [*(entry["cidr"] for entry in allowed_destinations), f"{server_tunnel_ip(tunnel_cidr)}/32"]
+    else:
+        routes = [*allowed_ips, *(attachment_routes or [])]
     merged: list[str] = []
-    for cidr in [*allowed_ips, *(attachment_routes or [])]:
+    for cidr in routes:
         if cidr and cidr not in merged:
             merged.append(cidr)
 
@@ -145,14 +153,15 @@ def render_agent_desired_state(
     for c in clients:
         if not c.get("enabled", True):
             continue
-        peers.append(
-            {
-                "public_key": c["public_key"],
-                "preshared_key": c.get("preshared_key"),
-                "allowed_ips": [f"{c['tunnel_ip']}/32"],
-                "enabled": True,
-            }
-        )
+        peer = {
+            "public_key": c["public_key"],
+            "preshared_key": c.get("preshared_key"),
+            "allowed_ips": [f"{c['tunnel_ip']}/32"],
+            "enabled": True,
+        }
+        if c.get("allowed_destinations") is not None:
+            peer["allowed_destinations"] = c["allowed_destinations"]
+        peers.append(peer)
     return {
         "listen_port": listen_port,
         "tunnel_cidr": tunnel_cidr,

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.10 — per-client destination policy (2026-12-25 UTC)
+
+### 한국어
+- **추가(client별 목적지 정책):** client `POST`/`PATCH`와 응답에 `allowed_destinations`를 추가했다. `null`(기본)은 기존 동작이고, 목록이면 gateway VM의 iptables가 그 client를 해당 IPv4 CIDR/protocol/port로만 전달한다. 빈 목록은 모두 차단한다. 다른 client와 gateway 자체로 가는 traffic도 차단한다. 열린 연결도 매 packet 검사하므로 제거된 목적지는 즉시 끊긴다. 정책 client의 `.conf` `AllowedIPs`는 목적지 CIDR과 gateway tunnel `/32`뿐이다.
+- **추가:** server 응답의 `supports_destination_policy`(`true`/`false`/`null`). 실행 중인 agent가 지원을 알린 뒤에만 `true`이며, 아니면 목록 저장을 409 `destination_policy_unsupported`로 거부한다. 구버전 agent에는 정책 peer를 보내지 않는다.
+- **변경:** 정책 client가 있는 export bundle은 `version: 2`다. 구버전은 이를 422로 거부한다. 정책 client가 없으면 계속 version 1이다.
+- **수정(Kolla):** `reconfigure`도 `deploy`/`upgrade`처럼 container 시작 전에 migration bootstrap을 실행한다.
+- **이행:** 추가 migration `009_destination_policy`가 필요하다. 기존 gateway VM의 agent는 자동 갱신되지 않으므로 이 기능을 쓰려면 gateway를 재생성해야 한다. 구버전 API는 migration된 DB에서 동작하지만 정책 client를 비활성으로 보고, 활성화 요청은 DB 제약으로 실패(500)한다.
+
+### English
+- **Added (per-client destination policy):** client `POST`/`PATCH` and responses carry `allowed_destinations`. `null` (default) keeps the current behaviour. With a list, iptables on the gateway VM forwards that client only to those IPv4 CIDR/protocol/port entries; an empty list blocks everything. Traffic to other clients and to the gateway itself is blocked too. Every packet of open connections is checked, so a removed destination stops at once. The `.conf` `AllowedIPs` of a policy client is exactly the destination CIDRs plus the gateway tunnel `/32`.
+- **Added:** `supports_destination_policy` (`true`/`false`/`null`) in server responses. It is `true` only after the running agent announced support; otherwise a list is refused with 409 `destination_policy_unsupported`. Older agents never receive a policy peer.
+- **Changed:** an export bundle that contains a policy client has `version: 2`, which older releases refuse with 422. Bundles without one stay at version 1.
+- **Fixed (Kolla):** `reconfigure` now runs the migration bootstrap before starting containers, like `deploy` and `upgrade`.
+- **Migration:** additive `009_destination_policy` is required. Agents on existing gateway VMs are not updated automatically; recreate the gateway to use the feature. Older API versions work with the migrated database, but see policy clients as disabled, and an attempt to enable one fails with 500 on a database constraint.
+
 ## 0.3.9 — released and deployed 2026-11-13 UTC
 
 ### 한국어
