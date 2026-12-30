@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.11 — security dependency updates (2026-12-30 UTC)
+
+### 한국어
+
+- 보안: Dependabot 경고에 따라 lock 파일의 urllib3 2.8.0, certifi 2026.10.18, msgpack 1.2.3, setuptools 84.1.0 (`uv.lock`, `sdk/uv.lock`)를 패치 버전으로 올렸습니다. 코드·설정·스키마 변경은 없습니다.
+
+### English
+
+- Security: locked urllib3 2.8.0, certifi 2026.10.18, msgpack 1.2.3, setuptools 84.1.0 (`uv.lock`, `sdk/uv.lock`) raised to patched releases for Dependabot alerts. No code, configuration or schema change.
+
 ## 0.3.10 — per-client destination policy (2026-12-25 UTC)
 
 ### 한국어

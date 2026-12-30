@@ -524,9 +524,9 @@ python3 scripts/check_architecture.py --staged
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "04614e3c39b752f433e7f415a4081aa91192a2072ee091a52e89ac8dad67aa83",
-  "reviewed_at": "2026-12-25T10:10:41Z",
-  "summary": "Release 0.3.10; per-client destination policy"
+  "source_sha256": "e5ecb81cf100a073c09557cc79b688cf56f02118827adf1266e1614a3fa02754",
+  "reviewed_at": "2026-12-30T05:19:07Z",
+  "summary": "Release 0.3.11; security dependency lock updates only; no migration or configuration change"
 }
 ```
 <!-- architecture-review:end -->
