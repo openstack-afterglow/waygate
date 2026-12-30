@@ -524,9 +524,9 @@ python3 scripts/check_architecture.py --staged
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "53fe87c1bb4a06aa5c6fe54088aaf47e7f2775a87c8b01e82176b28cac08a816",
-  "reviewed_at": "2026-12-30T03:00:26Z",
-  "summary": "Security lock upgrade only (uv.lock certifi/msgpack and, where flagged, urllib3/setuptools); no source, contract or structure change"
+  "source_sha256": "e5ecb81cf100a073c09557cc79b688cf56f02118827adf1266e1614a3fa02754",
+  "reviewed_at": "2026-12-30T05:19:07Z",
+  "summary": "Release 0.3.11; security dependency lock updates only; no migration or configuration change"
 }
 ```
 <!-- architecture-review:end -->

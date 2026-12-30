@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.11 — security dependency updates (2026-12-30 UTC)
 
 ### 한국어
 
